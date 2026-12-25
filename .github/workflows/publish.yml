@@ -23,14 +23,25 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - name: Download the release apk
+      - name: Download the release apk and icon
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
-        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.apk' --output app.apk
+        run: |
+          set -euo pipefail
+
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.apk' --output app.apk
+
+          ICON_ASSET=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '[.assets[] | select(.name | test("icon|logo"; "i"))][0].name // empty')
+          if [ -n "$ICON_ASSET" ]; then
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$ICON_ASSET" --output app-icon
+          fi
 
       - name: Push to the store
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
         run: |
           set -euo pipefail
@@ -46,10 +57,28 @@ jobs:
           curl -sf -X PUT "$(echo "$UP" | jq -r .upload_url)" \
             -H "Content-Type: application/vnd.android.package-archive" --data-binary @app.apk
 
+          ICON_URL=""
+          if [ -f app-icon ]; then
+            ICON_ASSET=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq '[.assets[] | select(.name | test("icon|logo"; "i"))][0].name // empty')
+            ICON_UP=$(curl -sf -X POST "$STORE/api/public/upload" \
+              -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+              -d "$(jq -n --arg id "$APP_ID" --arg name "$ICON_ASSET" \
+                    '{id:$id,file_name:$name}')")
+
+            curl -sf -X PUT "$(echo "$ICON_UP" | jq -r .upload_url)" \
+              -H "Content-Type: $(file --brief --mime-type app-icon)" --data-binary @app-icon
+            ICON_URL=$(echo "$ICON_UP" | jq -r .file_url)
+          fi
+
+          APP=$(jq -n --arg id "$APP_ID" --arg name "$APP_NAME" \
+            --arg v "$VERSION" \
+            --arg url "$(echo "$UP" | jq -r .file_url)" \
+            --arg icon_url "$ICON_URL" \
+            --argjson size "$(stat -c%s app.apk)" \
+            '{id:$id,name:$name,version:$v,file_url:$url,file_name:"app.apk",file_size:$size}
+             + (if $icon_url != "" then {icon_url:$icon_url} else {} end)')
+
           curl -sf -X POST "$STORE/api/public/apps" \
             -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-            -d "$(jq -n --arg id "$APP_ID" --arg name "$APP_NAME" \
-                  --arg v "$VERSION" \
-                  --arg url "$(echo "$UP" | jq -r .file_url)" \
-                  --argjson size "$(stat -c%s app.apk)" \
-                  '{id:$id,name:$name,version:$v,file_url:$url,file_name:"app.apk",file_size:$size}')"
+            -d "$APP"
