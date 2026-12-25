@@ -1,10 +1,37 @@
 name: Publish to DKS Apps
 
 on:
-  release:
-    types: [published]
+  workflow_call:
+    inputs:
+      app_id:
+        required: true
+        type: string
+      app_name:
+        required: true
+        type: string
+      description:
+        required: false
+        type: string
+        default: ""
+      release_tag:
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
+      app_id:
+        description: Store app ID
+        required: true
+        type: string
+      app_name:
+        description: Store display name
+        required: true
+        type: string
+      description:
+        description: Optional store description (at most 500 characters)
+        required: false
+        type: string
+        default: ""
       release_tag:
         description: GitHub release tag containing the APK
         required: true
@@ -16,69 +43,138 @@ permissions:
 
 env:
   STORE: https://project--5129a5fd-c4e5-52d6-b339-804b868325d1.lovable.app
-  APP_ID: app.pwhs.universalinstaller
-  APP_NAME: Universal Installer
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - name: Download the release apk and icon
+      - name: Validate inputs and release assets
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+          APP_ID: ${{ inputs.app_id }}
+          APP_NAME: ${{ inputs.app_name }}
+          DESCRIPTION: ${{ inputs.description }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_EVENT_TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
 
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.apk' --output app.apk
-
-          ICON_ASSET=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
-            --jq '[.assets[] | select(.name | test("icon|logo"; "i"))][0].name // empty')
-          if [ -n "$ICON_ASSET" ]; then
-            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --pattern "$ICON_ASSET" --output app-icon
+          TAG="${RELEASE_TAG:-$RELEASE_EVENT_TAG}"
+          if [ -z "$TAG" ]; then
+            echo "Invalid release_tag: release tag is empty"
+            exit 1
           fi
 
-      - name: Push to the store
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
-        run: |
-          set -euo pipefail
+          if ! [[ "$APP_ID" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]]; then
+            echo "Invalid app_id: '$APP_ID'"
+            exit 1
+          fi
 
-          TOKEN=$(curl -sf -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=dks-apps" | jq -r .value)
+          APP_NAME_LENGTH=$(printf '%s' "$APP_NAME" | jq -Rrs 'length')
+          if [ "$APP_NAME_LENGTH" -lt 1 ] || [ "$APP_NAME_LENGTH" -gt 80 ]; then
+            echo "Invalid app_name: '$APP_NAME' (must be 1 to 80 characters)"
+            exit 1
+          fi
+
+          DESCRIPTION_LENGTH=$(printf '%s' "$DESCRIPTION" | jq -Rrs 'length')
+          if [ "$DESCRIPTION_LENGTH" -gt 500 ]; then
+            echo "Invalid description: '$DESCRIPTION' (must be at most 500 characters)"
+            exit 1
+          fi
 
           VERSION="${TAG#v}"
-          UP=$(curl -sf -X POST "$STORE/api/public/upload" \
-            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-            -d "{\"id\":\"$APP_ID\",\"file_name\":\"app.apk\"}")
-
-          curl -sf -X PUT "$(echo "$UP" | jq -r .upload_url)" \
-            -H "Content-Type: application/vnd.android.package-archive" --data-binary @app.apk
-
-          ICON_URL=""
-          if [ -f app-icon ]; then
-            ICON_ASSET=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
-              --jq '[.assets[] | select(.name | test("icon|logo"; "i"))][0].name // empty')
-            ICON_UP=$(curl -sf -X POST "$STORE/api/public/upload" \
-              -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-              -d "$(jq -n --arg id "$APP_ID" --arg name "$ICON_ASSET" \
-                    '{id:$id,file_name:$name}')")
-
-            curl -sf -X PUT "$(echo "$ICON_UP" | jq -r .upload_url)" \
-              -H "Content-Type: $(file --brief --mime-type app-icon)" --data-binary @app-icon
-            ICON_URL=$(echo "$ICON_UP" | jq -r .file_url)
+          VERSION_LENGTH=$(printf '%s' "$VERSION" | jq -Rrs 'length')
+          if [ "$VERSION_LENGTH" -gt 40 ]; then
+            echo "Invalid version: '$VERSION' (must be at most 40 characters)"
+            exit 1
           fi
 
-          APP=$(jq -n --arg id "$APP_ID" --arg name "$APP_NAME" \
-            --arg v "$VERSION" \
-            --arg url "$(echo "$UP" | jq -r .file_url)" \
+          ASSETS_JSON=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets)
+          printf '%s' "$ASSETS_JSON" > release-assets.json
+
+          APK_NAMES=$(jq -r '[.assets[] | select(.name | test("\\.apk$"; "i")) | .name] | join("\n")' release-assets.json)
+          APK_COUNT=$(printf '%s' "$APK_NAMES" | awk 'NF { count++ } END { print count+0 }')
+          if [ "$APK_COUNT" -ne 1 ]; then
+            FOUND=$(jq -r '[.assets[] | .name] | join(", ")' release-assets.json)
+            if [ -z "$FOUND" ]; then
+              FOUND="<none>"
+            fi
+            echo "Invalid APK assets: found $APK_COUNT APK asset(s); release assets: $FOUND"
+            exit 1
+          fi
+
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "APK_NAME=$APK_NAMES" >> "$GITHUB_ENV"
+
+          ICON_NAME=$(jq -r '[.assets[] | select(.name | test("icon|logo"; "i") and test("\\.(png|webp|jpe?g|svg)$"; "i"))][0].name // empty' release-assets.json)
+          echo "ICON_NAME=$ICON_NAME" >> "$GITHUB_ENV"
+
+      - name: Download the release APK and icon
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$APK_NAME" --output app.apk
+
+          if [ -n "$ICON_NAME" ]; then
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$ICON_NAME" --output app-icon
+          fi
+
+      - name: Push APK, icon, and listing to the store
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_ID: ${{ inputs.app_id }}
+          APP_NAME: ${{ inputs.app_name }}
+          DESCRIPTION: ${{ inputs.description }}
+        run: |
+          set -euo pipefail
+
+          fresh_oidc() {
+            curl --fail-with-body --silent --show-error \
+              -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=dks-apps" \
+              | jq -r '.value'
+          }
+
+          # Upload the APK first. A fresh token is obtained immediately before each store API call.
+          APK_TOKEN=$(fresh_oidc)
+          APK_UP=$(curl --fail-with-body --silent --show-error -X POST "$STORE/api/public/upload" \
+            -H "Authorization: Bearer $APK_TOKEN" -H "Content-Type: application/json" \
+            -d "$(jq -n --arg id "$APP_ID" --arg name "$APK_NAME" '{id:$id,file_name:$name}')")
+
+          curl --fail-with-body --silent --show-error -X PUT "$(printf '%s' "$APK_UP" | jq -r '.upload_url')" \
+            -H "Content-Type: application/vnd.android.package-archive" --data-binary @app.apk
+          APK_URL=$(printf '%s' "$APK_UP" | jq -r '.file_url')
+
+          ICON_URL=""
+          if [ -f app-icon ] && [ -n "$ICON_NAME" ]; then
+            ICON_TOKEN=$(fresh_oidc)
+            ICON_UP=$(curl --fail-with-body --silent --show-error -X POST "$STORE/api/public/upload" \
+              -H "Authorization: Bearer $ICON_TOKEN" -H "Content-Type: application/json" \
+              -d "$(jq -n --arg id "$APP_ID" --arg name "$ICON_NAME" '{id:$id,file_name:$name}')")
+
+            curl --fail-with-body --silent --show-error -X PUT "$(printf '%s' "$ICON_UP" | jq -r '.upload_url')" \
+              -H "Content-Type: $(file --brief --mime-type app-icon)" --data-binary @app-icon
+            ICON_URL=$(printf '%s' "$ICON_UP" | jq -r '.file_url')
+          fi
+
+          APP=$(jq -n \
+            --arg id "$APP_ID" \
+            --arg name "$APP_NAME" \
+            --arg version "$VERSION" \
+            --arg description "$DESCRIPTION" \
+            --arg file_url "$APK_URL" \
             --arg icon_url "$ICON_URL" \
-            --argjson size "$(stat -c%s app.apk)" \
-            '{id:$id,name:$name,version:$v,file_url:$url,file_name:"app.apk",file_size:$size}
+            --arg file_name "$APK_NAME" \
+            --argjson file_size "$(stat -c%s app.apk)" \
+            '{id:$id,name:$name,version:$version,file_url:$file_url,file_name:$file_name,file_size:$file_size}
+             + (if $description != "" then {description:$description} else {} end)
              + (if $icon_url != "" then {icon_url:$icon_url} else {} end)')
 
-          curl -sf -X POST "$STORE/api/public/apps" \
-            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+          LISTING_TOKEN=$(fresh_oidc)
+          curl --fail-with-body --silent --show-error -X POST "$STORE/api/public/apps" \
+            -H "Authorization: Bearer $LISTING_TOKEN" -H "Content-Type: application/json" \
             -d "$APP"
