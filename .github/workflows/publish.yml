@@ -1,0 +1,44 @@
+name: Publish to DKS Apps
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Upload release APK to DKS Apps
+        env:
+          STORE: https://dev-project-liftoff.lovable.app
+          KEY: ${{ secrets.APP_UPLOAD_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          APP_ID: my-app
+          APP_NAME: My App
+        run: |
+          set -euo pipefail
+
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.apk' -O app.apk
+
+          R=$(curl -fsS --request POST "$STORE/api/public/upload" \
+            -H "Authorization: Bearer $KEY" \
+            -H 'Content-Type: application/json' \
+            --data "$(jq -nc --arg id "$APP_ID" '{id:$id,file_name:"app.apk"}')")
+          UPLOAD_URL=$(jq -er '.upload_url | strings | select(length > 0)' <<< "$R")
+          FILE_URL=$(jq -er '.file_url | strings | select(length > 0)' <<< "$R")
+
+          curl -fsS --request PUT "$UPLOAD_URL" \
+            -H 'Content-Type: application/vnd.android.package-archive' \
+            --data-binary @app.apk
+
+          jq -n --arg id "$APP_ID" --arg name "$APP_NAME" --arg v "$TAG" \
+            --arg f "$FILE_URL" --argjson s "$(stat -c%s app.apk)" \
+            '{id:$id,name:$name,version:$v,file_url:$f,file_size:$s}' |
+            curl -fsS --request POST "$STORE/api/public/apps" \
+              -H "Authorization: Bearer $KEY" \
+              -H 'Content-Type: application/json' \
+              --data-binary @-
