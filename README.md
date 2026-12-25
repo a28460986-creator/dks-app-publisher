@@ -4,7 +4,7 @@ This repository publishes Android APK releases to the [DKS Apps website](https:/
 
 ## Setup
 
-1. Add a repository Actions secret named `APP_UPLOAD_KEY` with the upload key from the DKS Apps site (**Settings → Secrets and variables → Actions**).
+1. Add a repository Actions secret named `APP_UPLOAD_KEY` with the upload key from the DKS Apps site (**Settings > Secrets and variables > Actions**).
 2. In `.github/workflows/publish.yml`, set `APP_ID` to the app's stable ID and `APP_NAME` to its display name.
 3. Create and publish a GitHub Release with an `.apk` file attached.
 
