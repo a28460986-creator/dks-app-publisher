@@ -1,0 +1,78 @@
+name: Remove from DKS Apps
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_id:
+        description: App ID to remove
+        required: true
+        type: string
+      confirm:
+        description: Type the app ID again to confirm removal
+        required: true
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  STORE: https://project--5129a5fd-c4e5-52d6-b339-804b868325d1.lovable.app
+
+jobs:
+  remove:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate removal
+        env:
+          APP_ID: ${{ inputs.app_id }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+
+          if [ "$CONFIRM" != "$APP_ID" ]; then
+            echo "Confirmation mismatch: confirm must equal app_id"
+            exit 1
+          fi
+
+          if ! [[ "$APP_ID" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]]; then
+            echo "Invalid app_id: '$APP_ID'"
+            exit 1
+          fi
+
+      - name: Delete app and stored files
+        env:
+          APP_ID: ${{ inputs.app_id }}
+        run: |
+          set -euo pipefail
+
+          fresh_oidc() {
+            curl --fail-with-body --silent --show-error \
+              -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=dks-apps" \
+              | jq -r '.value'
+          }
+
+          TOKEN=$(fresh_oidc)
+          set +e
+          HTTP_STATUS=$(curl --fail-with-body --silent --show-error \
+            -w '%{http_code}' -o /tmp/remove-response \
+            -X DELETE "$STORE/api/public/apps?id=$APP_ID" \
+            -H "Authorization: Bearer $TOKEN")
+          CURL_STATUS=$?
+          set -e
+
+          if [ -f /tmp/remove-response ]; then
+            cat /tmp/remove-response
+            echo
+          fi
+
+          if [ "$CURL_STATUS" -ne 0 ] && [ "$HTTP_STATUS" = "404" ]; then
+            echo "App not found (404): no app with id '$APP_ID'"
+            exit 1
+          fi
+
+          if [ "$CURL_STATUS" -ne 0 ]; then
+            echo "Store removal failed with HTTP status $HTTP_STATUS"
+            exit 1
+          fi
