@@ -17,17 +17,77 @@ jobs:
           KEY: ${{ secrets.APP_UPLOAD_KEY }}
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
-          APP_ID: my-app
-          APP_NAME: My App
+          APP_ID: app.pwhs.universalinstaller
+          APP_NAME: Universal Installer
+          APP_VERSION: 2.1.0
         run: |
           set -euo pipefail
 
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.apk' -O app.apk
+          if [[ -z "${KEY:-}" ]]; then
+            echo "APP_UPLOAD_KEY is not configured" >&2
+            exit 1
+          fi
+
+          if [[ ! "$APP_ID" =~ ^[a-z0-9._-]{1,64}$ ]]; then
+            echo "APP_ID must contain 1-64 lowercase letters, numbers, dots, dashes, or underscores" >&2
+            exit 1
+          fi
+
+          if [[ -z "${APP_NAME// }" ]]; then
+            echo "APP_NAME must not be empty" >&2
+            exit 1
+          fi
+
+          mapfile -t APK_ASSETS < <(
+            gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets \
+              --jq '.assets[].name | select(test("\\.apk$"; "i"))'
+          )
+
+          if (( ${#APK_ASSETS[@]} != 1 )); then
+            echo "Release must contain exactly one APK asset; found ${#APK_ASSETS[@]}" >&2
+            exit 1
+          fi
+
+          APK_NAME="${APK_ASSETS[0]}"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$APK_NAME" -O app.apk
+
+          mapfile -t ICON_ASSETS < <(
+            gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets \
+              --jq '.assets[].name | select(test("\\.(png|jpe?g|webp)$"; "i"))'
+          )
+
+          ICON_URL=""
+          if (( ${#ICON_ASSETS[@]} > 1)); then
+            echo "Release must contain at most one icon asset; found ${#ICON_ASSETS[@]}" >&2
+            exit 1
+          fi
+
+          if (( ${#ICON_ASSETS[@]} == 1)); then
+            ICON_NAME="${ICON_ASSETS[0]}"
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$ICON_NAME" -O app-icon
+
+            case "$ICON_NAME" in
+              *.png|*.PNG) ICON_TYPE="image/png" ;;
+              *.jpg|*.JPG|*.jpeg|*.JPEG) ICON_TYPE="image/jpeg" ;;
+              *) ICON_TYPE="image/webp" ;;
+            esac
+
+            ICON_UPLOAD=$(curl -fsS --request POST "$STORE/api/public/upload" \
+              -H "Authorization: Bearer $KEY" \
+              -H 'Content-Type: application/json' \
+              --data "$(jq -nc --arg id "$APP_ID" --arg name "$ICON_NAME" '{id:$id,file_name:$name}')")
+            ICON_UPLOAD_URL=$(jq -er '.upload_url | strings | select(length > 0)' <<< "$ICON_UPLOAD")
+            ICON_URL=$(jq -er '.file_url | strings | select(length > 0)' <<< "$ICON_UPLOAD")
+
+            curl -fsS --request PUT "$ICON_UPLOAD_URL" \
+              -H "Content-Type: $ICON_TYPE" \
+              --data-binary @app-icon
+          fi
 
           R=$(curl -fsS --request POST "$STORE/api/public/upload" \
             -H "Authorization: Bearer $KEY" \
             -H 'Content-Type: application/json' \
-            --data "$(jq -nc --arg id "$APP_ID" '{id:$id,file_name:"app.apk"}')")
+            --data "$(jq -nc --arg id "$APP_ID" --arg name "$APK_NAME" '{id:$id,file_name:$name}')")
           UPLOAD_URL=$(jq -er '.upload_url | strings | select(length > 0)' <<< "$R")
           FILE_URL=$(jq -er '.file_url | strings | select(length > 0)' <<< "$R")
 
@@ -35,9 +95,10 @@ jobs:
             -H 'Content-Type: application/vnd.android.package-archive' \
             --data-binary @app.apk
 
-          jq -n --arg id "$APP_ID" --arg name "$APP_NAME" --arg v "$TAG" \
-            --arg f "$FILE_URL" --argjson s "$(stat -c%s app.apk)" \
-            '{id:$id,name:$name,version:$v,file_url:$f,file_size:$s}' |
+          jq -n --arg id "$APP_ID" --arg name "$APP_NAME" --arg v "$APP_VERSION" \
+            --arg f "$FILE_URL" --arg i "$ICON_URL" --argjson s "$(stat -c%s app.apk)" \
+            '{id:$id,name:$name,version:$v,file_url:$f,file_size:$s}
+             + (if $i != "" then {icon_url:$i} else {} end)' |
             curl -fsS --request POST "$STORE/api/public/apps" \
               -H "Authorization: Bearer $KEY" \
               -H 'Content-Type: application/json' \
