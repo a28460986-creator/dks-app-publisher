@@ -2,6 +2,12 @@
 
 This repository publishes Android APK releases to the [DKS Apps website](https://dev-project-liftoff.lovable.app). It contains only the release-publishing workflow and its setup instructions.
 
+## INSTRUCTIONS
+
+**Create and publish a GitHub Release first, with the APK attached.** Then run the **Publish to DKS Apps** workflow.
+
+A tag alone or a draft release is not sufficient. The manual workflow cannot find the APK until the release has been published and the release asset is attached.
+
 ## Publishing
 
 The publisher workflow is reusable. App repositories publish their own release assets and define their app ID, display name, and optional description in their caller workflow. This keeps app metadata and releases with the app source.
